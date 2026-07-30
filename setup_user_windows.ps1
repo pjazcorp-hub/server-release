@@ -1,5 +1,5 @@
 # setup_user_windows.ps1
-# Picture Manager Server — User installer (Windows)
+# Photo Manager — User installer (Windows)
 #
 # What this does:
 #   1. Install Docker Desktop (if not already installed)
@@ -11,15 +11,33 @@
 
 $ErrorActionPreference = "Stop"
 
-# Installer folder (docker-compose.yml is here)
+# Installer folder (docker-compose.yml/.env は最初ここにある)
 $installerDir = $PSScriptRoot
+
+# --------------------------------------------------
+# 0. compose固定位置の準備・既存ユーザーの移行
+#    (Watchtower代替のupdaterコンポーネントが「どこのdocker-compose.yml/.envを見ればいいか」
+#     を常に一定の場所から判断できるようにするため、ユーザーが解凍した任意フォルダではなく
+#     固定位置に集約する)
+# --------------------------------------------------
+$fixedComposeDir = "C:\pjazcorp\compose"
+New-Item -ItemType Directory -Force $fixedComposeDir | Out-Null
+
+$envPath = Join-Path $fixedComposeDir ".env"
+$oldEnvPath = Join-Path $installerDir ".env"
+if (-not (Test-Path $envPath) -and (Test-Path $oldEnvPath)) {
+    # 既存インストールの.env(JWT_SECRET等)を固定位置へ1回だけ移行する。
+    # ここで新規発行してしまうとJWT_SECRETが変わり全端末の再ペアリングが必要になるため、
+    # 必ず既存ファイルをコピーしてから以降の処理に進む。
+    Copy-Item $oldEnvPath $envPath
+}
 
 function Update-SessionPath {
     $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
 }
 
 Write-Host ""
-Write-Host "  Picture Manager Server — Setup"
+Write-Host "  Photo Manager — Setup"
 Write-Host "========================================"
 
 # --------------------------------------------------
@@ -59,7 +77,6 @@ Write-Host "    Docker is running."
 # --------------------------------------------------
 Write-Host ""
 Write-Host "==> Checking server port..."
-$envPath = Join-Path $installerDir ".env"
 $existingPort = ""
 if (Test-Path $envPath) {
     $existingPort = (Get-Content $envPath | Select-String "SERVER_PORT=(.+)").Matches.Groups[1].Value
@@ -118,12 +135,18 @@ Write-Host "    Done."
 # --------------------------------------------------
 Write-Host ""
 Write-Host "==> Detecting local WiFi IP..."
-$localIP = (Get-NetIPAddress -AddressFamily IPv4 |
-    Where-Object {
-        $_.IPAddress -notmatch "^127\." -and
-        $_.IPAddress -notmatch "^169\.254\." -and
-        $_.IPAddress -notmatch "^172\."
-    } | Select-Object -First 1).IPAddress
+# モバイルホットスポット(ICS, 192.168.137.x)やVPN/Hyper-V等の仮想アダプタを誤検出しないよう、
+# 実際にデフォルトゲートウェイへ出て行くインターフェースのIPを使う。
+$defaultRoute = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
+    Sort-Object -Property RouteMetric |
+    Select-Object -First 1
+
+$localIP = $null
+if ($defaultRoute) {
+    $localIP = (Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $defaultRoute.InterfaceIndex -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notmatch "^169\.254\." } |
+        Select-Object -First 1).IPAddress
+}
 
 if (-not $localIP) {
     $localIP = "127.0.0.1"
@@ -149,6 +172,7 @@ $watchtowerToken = -join ((65..90) + (97..122) + (48..57) | Get-Random -Count 32
 
 @"
 PJAZCORP_PATH=C:/pjazcorp
+PJAZCORP_COMPOSE_PATH=C:/pjazcorp/compose
 SERVER_IP=$localIP
 SERVER_PORT=$serverPort
 WIFI_SSID=$wifiSSID
@@ -159,10 +183,13 @@ Write-Host "    .env generated."
 
 # --------------------------------------------------
 # 6. Pull image and start server
+#    (docker-compose.ymlは常に最新をインストーラーフォルダから固定位置へコピーする。
+#     以降のdocker-compose呼び出しは固定位置を対象に実行する)
 # --------------------------------------------------
 Write-Host ""
 Write-Host "==> Pulling latest server image..."
-Set-Location $installerDir
+Copy-Item (Join-Path $installerDir "docker-compose.yml") $fixedComposeDir -Force
+Set-Location $fixedComposeDir
 docker-compose pull
 if ($LASTEXITCODE -ne 0) {
     Write-Host "    [!] Failed to pull image. Check your internet connection."

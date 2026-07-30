@@ -1,6 +1,6 @@
 #!/bin/bash
 # setup_user_mac.sh
-# Picture Manager Server — User installer (macOS)
+# Photo Manager — User installer (macOS)
 #
 # What this does:
 #   1. Install Homebrew (if not already installed)
@@ -14,8 +14,27 @@ set -e
 
 INSTALLER_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# --------------------------------------------------
+# 0. compose固定位置の準備・既存ユーザーの移行
+#    (Watchtower代替のupdaterコンポーネントが「どこのdocker-compose.yml/.envを見ればいいか」
+#     を常に一定の場所から判断できるようにするため、ユーザーが解凍した任意フォルダではなく
+#     固定位置に集約する)
+# --------------------------------------------------
+FIXED_COMPOSE_DIR="/Users/Shared/pjazcorp/compose"
+sudo mkdir -p "$FIXED_COMPOSE_DIR"
+sudo chmod 777 "$FIXED_COMPOSE_DIR"
+
+ENV_PATH="$FIXED_COMPOSE_DIR/.env"
+OLD_ENV_PATH="$INSTALLER_DIR/.env"
+if [ ! -f "$ENV_PATH" ] && [ -f "$OLD_ENV_PATH" ]; then
+    # 既存インストールの.env(JWT_SECRET等)を固定位置へ1回だけ移行する。
+    # ここで新規発行してしまうとJWT_SECRETが変わり全端末の再ペアリングが必要になるため、
+    # 必ず既存ファイルをコピーしてから以降の処理に進む。
+    cp "$OLD_ENV_PATH" "$ENV_PATH"
+fi
+
 echo ""
-echo "  Picture Manager Server — Setup"
+echo "  Photo Manager — Setup"
 echo "========================================"
 
 # --------------------------------------------------
@@ -45,9 +64,10 @@ if ! command -v docker &>/dev/null; then
     brew install --cask docker
     echo ""
     echo "    [!] Docker Desktop installed."
-    echo "    [!] Opening Docker Desktop..."
+    echo "    [!] Please open Docker Desktop from Applications, wait for it to start,"
+    echo "    [!] then run this installer again."
     open /Applications/Docker.app
-    echo "    [!] Please follow the on-screen instructions (e.g., accept terms, enter password)."
+    exit 0
 fi
 
 echo "==> Checking Docker daemon..."
@@ -55,7 +75,7 @@ if ! docker info &>/dev/null; then
     echo "    [!] Docker is not fully running yet."
     echo "    [!] Waiting for Docker to start (this may take a few minutes)..."
     open /Applications/Docker.app 2>/dev/null || true
-    
+    # 起動するまで3秒ごとに「.」を表示して待ち続けるループ
     while ! docker info &>/dev/null; do
         sleep 3
         echo -n "."
@@ -79,7 +99,6 @@ echo "    Done."
 # --------------------------------------------------
 echo ""
 echo "==> Checking server port..."
-ENV_PATH="$INSTALLER_DIR/.env"
 EXISTING_PORT=""
 if [ -f "$ENV_PATH" ]; then
     EXISTING_PORT=$(grep "SERVER_PORT=" "$ENV_PATH" | cut -d'=' -f2)
@@ -134,14 +153,17 @@ fi
 WATCHTOWER_TOKEN=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32 || true)
 
 echo "==> Detecting WiFi SSID..."
-WIFI_SSID=$(networksetup -getairportnetwork en0 2>/dev/null | grep "Current Wi-Fi Network:" | sed 's/Current Wi-Fi Network: //' || true)
+WIFI_SSID=$(networksetup -getairportnetwork en0 2>/dev/null | sed 's/Current Wi-Fi Network: //' || true)
+[ "$WIFI_SSID" = "You are not associated with an AirPort network." ] && WIFI_SSID=""
 if [ -z "$WIFI_SSID" ]; then
-    WIFI_SSID=$(networksetup -getairportnetwork en1 2>/dev/null | grep "Current Wi-Fi Network:" | sed 's/Current Wi-Fi Network: //' || true)
+    WIFI_SSID=$(networksetup -getairportnetwork en1 2>/dev/null | sed 's/Current Wi-Fi Network: //' || true)
+    [ "$WIFI_SSID" = "You are not associated with an AirPort network." ] && WIFI_SSID=""
 fi
 echo "    WiFi SSID: $WIFI_SSID"
 
 cat > "$ENV_PATH" <<EOF
 PJAZCORP_PATH=/Users/Shared/pjazcorp
+PJAZCORP_COMPOSE_PATH=/Users/Shared/pjazcorp/compose
 SERVER_IP=$LOCAL_IP
 SERVER_PORT=$SERVER_PORT
 WIFI_SSID=$WIFI_SSID
@@ -152,10 +174,13 @@ echo "    .env generated."
 
 # --------------------------------------------------
 # 6. Pull image and start server
+#    (docker-compose.ymlは常に最新をインストーラーフォルダから固定位置へコピーする。
+#     以降のdocker compose呼び出しは固定位置を対象に実行する)
 # --------------------------------------------------
 echo ""
 echo "==> Pulling latest server image..."
-cd "$INSTALLER_DIR"
+cp "$INSTALLER_DIR/docker-compose.yml" "$FIXED_COMPOSE_DIR/docker-compose.yml"
+cd "$FIXED_COMPOSE_DIR"
 docker compose pull
 
 echo ""
@@ -170,6 +195,7 @@ echo ""
 echo "==> Trusting server certificate..."
 CERT_PATH="/Users/Shared/pjazcorp/sdata/cert.pem"
 CERT_READY=0
+# 最大30秒間、1秒ごとに証明書ファイルが作られたかチェックするループ
 for i in $(seq 1 30); do
     if [ -f "$CERT_PATH" ]; then CERT_READY=1; break; fi
     sleep 1
@@ -192,29 +218,8 @@ fi
 echo ""
 echo "========================================"
 echo "  Setup complete!"
-# connect.html の言語順序を「日本語 / 韓国語 / 英語」に並び替える
-HTML_FILE="/Users/Shared/pjazcorp/connect.html"
-if [ -f "$HTML_FILE" ]; then
-python3 -c "
-import sys
-with open(sys.argv[1], 'r', encoding='utf-8') as f: text = f.read()
-text = text.replace('접속 정보 / 接続情報 / Connection Info', '接続情報 / 접속 정보 / Connection Info')
-text = text.replace('접속 주소 / 接続先アドレス / Server address', '接続先アドレス / 접속 주소 / Server address')
-text = text.replace('(클릭하여 열기 / クリックして開く / click to open)', '(クリックして開く / 클릭하여 열기 / click to open)')
-text = text.replace('PIN 번호 / PIN番号 / PIN code', 'PIN番号 / PIN 번호 / PIN code')
-text = text.replace('지금 업데이트 확인 / 今すぐアップデート確認 / Check for update now', '今すぐアップデート確認 / 지금 업데이트 확인 / Check for update now')
-text = text.replace('확인 중... / 確認中... / Checking...', '確認中... / 확인 중... / Checking...')
-text = text.replace('업데이트를 확인했습니다. 새 버전이 있으면 잠시 후 서버가 자동으로 재시작됩니다. / アップデートを確認しました。新しいバージョンがあれば、まもなくサーバーが自動的に再起動します。 / Update check triggered. If a new version is available, the server will restart automatically shortly.', 'アップデートを確認しました。新しいバージョンがあれば、まもなくサーバーが自動的に再起動します。 / 업데이트를 확인했습니다. 새 버전이 있으면 잠시 후 서버가 자동으로 재시작됩니다. / Update check triggered. If a new version is available, the server will restart automatically shortly.')
-text = text.replace('PIN이 이미 바뀌었을 수 있습니다. 이 페이지를 새로고침한 뒤 다시 시도하세요. / PINがすでに変わっている可能性があります。このページを再読み込みしてから再試行してください。 / The PIN may have changed already. Refresh this page and try again.', 'PINがすでに変わっている可能性があります。このページを再読み込みしてから再試行してください。 / PIN이 이미 바뀌었을 수 있습니다. 이 페이지를 새로고침한 뒤 다시 시도하세요. / The PIN may have changed already. Refresh this page and try again.')
-text = text.replace('이 서버는 업데이트 확인 기능이 설정되어 있지 않습니다. 설치 프로그램을 다시 실행해주세요. / このサーバーはアップデート確認機能が設定されていません。インストーラーを再実行してください。 / Update check is not configured on this server. Please re-run the installer.', 'このサーバーはアップデート確認機能が設定されていません。インストーラーを再実行してください。 / 이 서버는 업데이트 확인 기능이 설정되어 있지 않습니다. 설치 프로그램을 다시 실행해주세요. / Update check is not configured on this server. Please re-run the installer.')
-text = text.replace('확인에 실패했습니다. 다시 시도해 주세요. / 確認に失敗しました。もう一度お試しください。 / Check failed. Please try again.', '確認に失敗しました。もう一度お試しください。 / 확인에 실패했습니다. 다시 시도해 주세요. / Check failed. Please try again.')
-text = text.replace('서버에 연결할 수 없습니다. 새 버전으로 재시작 중일 수 있습니다. / サーバーに接続できません。新しいバージョンで再起動中の可能性があります。 / Cannot reach the server. It may be restarting with a new version.', 'サーバーに接続できません。新しいバージョンで再起動中の可能性があります。 / 서버에 연결할 수 없습니다. 새 버전으로 재시작 중일 수 있습니다. / Cannot reach the server. It may be restarting with a new version.')
-with open(sys.argv[1], 'w', encoding='utf-8') as f: f.write(text)
-" "$HTML_FILE"
-fi
-
-# 自動でブラウザを開く
-open "$HTML_FILE" 2>/dev/null || true
-
+echo "  Open /Users/Shared/pjazcorp/connect.html to see the QR code and server address."
+echo "========================================"
+echo ""
 echo "Press Enter to close"
 read -r
